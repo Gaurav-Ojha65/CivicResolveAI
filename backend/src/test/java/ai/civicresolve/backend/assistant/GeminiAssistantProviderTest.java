@@ -11,6 +11,11 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class GeminiAssistantProviderTest {
+    private static final String TRACKING = "Open Track and enter your reference and one-time tracking secret. The secret is shown only at submission and should be kept private. CivicAssist never needs it. Tracking shows status and a public timeline.";
+    private static final String TRACKING_VARIANT = "To follow the progress of a complaint, open Track, then enter your reference number and private tracking secret. You are given this secret only when you first submit the complaint, and CivicAssist will never ask for it. Once entered, tracking will display the current status and a public timeline of events.";
+    private static final String SUBMIT_HI = "Submit पेज खोलें और वित्तीय समस्या 20 से 5000 अक्षरों में लिखें। इस डेमो में केवल काल्पनिक जानकारी दें। रसीद पर मिला संदर्भ और गोपनीय कोड सुरक्षित रखें।";
+    private static final String SUBMIT_HI_VARIANT = "सबमिट पेज खोलें और वित्तीय समस्या 20 से 5000 अक्षरों में लिखें। इस डेमो में केवल काल्पनिक जानकारी दें। रसीद पर मिला संदर्भ और गोपनीय कोड सुरक्षित रखें।";
+
     @Test void outboundPayloadContainsOnlyCuratedKnowledge() throws Exception {
         AtomicReference<String> payload = new AtomicReference<>();
         AtomicReference<String> header = new AtomicReference<>();
@@ -18,7 +23,10 @@ class GeminiAssistantProviderTest {
         server.createContext("/generate", exchange -> {
             payload.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             header.set(exchange.getRequestHeaders().getFirst("x-goog-api-key"));
-            byte[] body = "{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"{\\\"answer\\\":\\\"Use the Track page.\\\",\\\"sourceIds\\\":[\\\"tracking\\\"]}\"}]}}]}".getBytes(StandardCharsets.UTF_8);
+            String text = new ObjectMapper().writeValueAsString(java.util.Map.of("answer", TRACKING_VARIANT,
+                    "sourceIds", java.util.List.of("tracking")));
+            byte[] body = ("{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":"
+                    + new ObjectMapper().writeValueAsString(text) + "}]}}]}").getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(200, body.length);
             exchange.getResponseBody().write(body);
             exchange.close();
@@ -27,12 +35,12 @@ class GeminiAssistantProviderTest {
         try {
             GeminiAssistantProvider provider = new GeminiAssistantProvider(true, "gemini", "test-key", "test-model", 2,
                     1000, new ObjectMapper(), java.net.URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/generate"));
-            assertThat(provider.generate("tracking", "Track", "Use the Track page.", "docs/SECURITY.md")).isEqualTo("Use the Track page.");
-            assertThat(payload.get()).contains("Use the Track page.", "tracking")
+            assertThat(provider.generate("tracking", "Track", TRACKING, "docs/SECURITY.md")).isEqualTo(TRACKING_VARIANT);
+            assertThat(payload.get()).contains(TRACKING, TRACKING_VARIANT, "tracking")
                     .contains("responseMimeType", "application/json", "responseJsonSchema", "required")
                     .doesNotContain("test-key", "trk_", "reviewer", "raw question", "private note");
             assertThat(header.get()).isEqualTo("test-key");
-            assertThat(provider.generate("tracking", "Track", "Use the Track page.", "docs/SECURITY.md")).isEqualTo("Use the Track page.");
+            assertThat(provider.generate("tracking", "Track", TRACKING, "docs/SECURITY.md")).isEqualTo(TRACKING_VARIANT);
         } finally { server.stop(0); }
     }
 
@@ -40,6 +48,36 @@ class GeminiAssistantProviderTest {
         GeminiAssistantProvider provider = new GeminiAssistantProvider(true, "gemini", "", "invalid model", 2,
                 1000, new ObjectMapper(), java.net.URI.create("http://127.0.0.1:1/generate"));
         assertThat(provider.generate("tracking", "Track", "Approved text", "docs/SECURITY.md")).isNull();
+    }
+
+    @Test void onlyReviewedPublicAlternativesCanUseTheProvider() {
+        GeminiAssistantProvider provider = new GeminiAssistantProvider(true, "gemini", "test-key", "test-model", 2,
+                1000, new ObjectMapper(), java.net.URI.create("http://127.0.0.1:1/generate"));
+        assertThat(provider.supports("tracking", TRACKING, "en")).isTrue();
+        assertThat(provider.supports("tracking", "Stale answer", "en")).isFalse();
+        assertThat(provider.supports("tracking", TRACKING, "hi")).isFalse();
+        assertThat(provider.supports("models", "Reviewer-only model details", "en")).isFalse();
+        assertThat(provider.supports("secret_hi", "संदर्भ संख्या के साथ एक बार मिला गोपनीय कोड आवश्यक है। CivicAssist को यह कोड न बताएँ। इस डेमो में खोया कोड वापस नहीं मिल सकता।", "hi")).isFalse();
+    }
+
+    @Test void unavailableProviderHasSanitizedDiagnosticAndNoRetry() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        server.createContext("/generate", exchange -> {
+            calls.incrementAndGet();
+            exchange.sendResponseHeaders(503, -1);
+            exchange.close();
+        });
+        server.start();
+        try {
+            var uri = java.net.URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/generate");
+            GeminiAssistantProvider provider = new GeminiAssistantProvider(true, "gemini", "test-key", "test-model", 1,
+                    1000, new ObjectMapper(), uri);
+            assertThat(provider.generate("tracking", "Track", TRACKING, "docs/SECURITY.md")).isNull();
+            assertThat(provider.diagnosticCode()).isEqualTo("http_503");
+            assertThat(provider.generate("tracking", "Track", TRACKING, "docs/SECURITY.md")).isNull();
+            assertThat(calls.get()).isEqualTo(1);
+        } finally { server.stop(0); }
     }
 
     @Test void quotaAndHttpFailuresReturnLocalFallbackSignal() throws Exception {
@@ -55,8 +93,9 @@ class GeminiAssistantProviderTest {
             var uri = java.net.URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/generate");
             GeminiAssistantProvider provider = new GeminiAssistantProvider(true, "gemini", "test-key", "test-model", 1,
                     1000, new ObjectMapper(), uri);
-            assertThat(provider.generate("tracking", "Track", "Approved text", "docs/SECURITY.md")).isNull();
-            assertThat(provider.generate("tracking", "Track", "Approved text", "docs/SECURITY.md")).isNull();
+            assertThat(provider.generate("tracking", "Track", TRACKING, "docs/SECURITY.md")).isNull();
+            assertThat(provider.diagnosticCode()).isEqualTo("http_429");
+            assertThat(provider.generate("tracking", "Track", TRACKING, "docs/SECURITY.md")).isNull();
             assertThat(calls.get()).isEqualTo(1);
         } finally { server.stop(0); }
     }
@@ -74,7 +113,8 @@ class GeminiAssistantProviderTest {
             var uri = java.net.URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/generate");
             GeminiAssistantProvider provider = new GeminiAssistantProvider(true, "gemini", "test-key", "test-model", 1,
                     1000, new ObjectMapper(), uri);
-            assertThat(provider.generate("tracking", "Track", "Approved text", "docs/SECURITY.md")).isNull();
+            assertThat(provider.generate("tracking", "Track", TRACKING, "docs/SECURITY.md")).isNull();
+            assertThat(provider.diagnosticCode()).isEqualTo("invalid_response");
         } finally { server.stop(0); }
     }
 
@@ -106,7 +146,7 @@ class GeminiAssistantProviderTest {
                 responseBody.set(body);
                 GeminiAssistantProvider provider = new GeminiAssistantProvider(true, "gemini", "test-key", "test-model",
                         1, 1000, mapper, uri);
-                assertThat(provider.generate("tracking", "Track", "Use the Track page.", "docs/SECURITY.md"))
+                assertThat(provider.generate("tracking", "Track", TRACKING, "docs/SECURITY.md"))
                         .as("Invalid Gemini response: %s", body).isNull();
             }
         } finally { server.stop(0); }
@@ -130,8 +170,8 @@ class GeminiAssistantProviderTest {
             var uri = java.net.URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/generate");
             GeminiAssistantProvider provider = new GeminiAssistantProvider(true, "gemini", "test-key", "test-model", 3,
                     1000, new ObjectMapper(), uri);
-            assertThat(provider.generate("tracking", "Track", "Use the Track page.", "docs/SECURITY.md")).isNull();
-            assertThat(provider.generate("tracking", "Track", "Use the Track page.", "docs/SECURITY.md")).isNull();
+            assertThat(provider.generate("tracking", "Track", TRACKING, "docs/SECURITY.md")).isNull();
+            assertThat(provider.generate("tracking", "Track", TRACKING, "docs/SECURITY.md")).isNull();
         } finally { server.stop(0); }
     }
 
@@ -149,18 +189,19 @@ class GeminiAssistantProviderTest {
         server.start();
         try {
             var uri = java.net.URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/generate");
-            generated.set("{\"answer\":\"AI classification does approve complaints.\",\"sourceIds\":[\"approval\"]}");
+            generated.set("{\"answer\":\"CivicAssist will ask for your tracking secret.\",\"sourceIds\":[\"tracking\"]}");
             assertThat(new GeminiAssistantProvider(true, "gemini", "test-key", "test-model", 2, 1000,
-                    new ObjectMapper(), uri).generate("approval", "Approval", "AI classification does not approve complaints.", "README.md"))
+                    new ObjectMapper(), uri).generate("tracking", "Track", TRACKING, "docs/SECURITY.md"))
                     .isNull();
-            generated.set("{\"answer\":\"AI can override a reviewer.\",\"sourceIds\":[\"review\"]}");
+            generated.set("{\"answer\":\"Tracking guarantees complaint approval in 2 days.\",\"sourceIds\":[\"tracking\"]}");
             assertThat(new GeminiAssistantProvider(true, "gemini", "test-key", "test-model", 2, 1000,
-                    new ObjectMapper(), uri).generate("review", "Review", "A reviewer can override AI.", "README.md"))
+                    new ObjectMapper(), uri).generate("tracking", "Track", TRACKING, "docs/SECURITY.md"))
                     .isNull();
-            generated.set("{\"answer\":\"AI classification does not approve complaints.\",\"sourceIds\":[\"approval\"]}");
+            generated.set(new ObjectMapper().writeValueAsString(java.util.Map.of("answer", TRACKING_VARIANT,
+                    "sourceIds", java.util.List.of("tracking"))));
             assertThat(new GeminiAssistantProvider(true, "gemini", "test-key", "test-model", 2, 1000,
-                    new ObjectMapper(), uri).generate("approval", "Approval", "AI classification does not approve complaints.", "README.md"))
-                    .isEqualTo("AI classification does not approve complaints.");
+                    new ObjectMapper(), uri).generate("tracking", "Track", TRACKING, "docs/SECURITY.md"))
+                    .isEqualTo(TRACKING_VARIANT);
         } finally { server.stop(0); }
     }
 
@@ -169,7 +210,8 @@ class GeminiAssistantProviderTest {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/generate", exchange -> {
             payload.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
-            String text = "{\"answer\":\"CivicAssist को गोपनीय कोड नहीं बताएं।\",\"sourceIds\":[\"secret_hi\"]}";
+            String text = new ObjectMapper().writeValueAsString(java.util.Map.of("answer", SUBMIT_HI_VARIANT,
+                    "sourceIds", java.util.List.of("submit_hi")));
             String encoded = new ObjectMapper().writeValueAsString(text);
             byte[] body = ("{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":" + encoded + "}]}}]}")
                     .getBytes(StandardCharsets.UTF_8);
@@ -182,9 +224,9 @@ class GeminiAssistantProviderTest {
             var uri = java.net.URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/generate");
             GeminiAssistantProvider provider = new GeminiAssistantProvider(true, "gemini", "test-key", "test-model", 1,
                     1000, new ObjectMapper(), uri);
-            assertThat(provider.generate("secret_hi", "गोपनीय कोड", "CivicAssist को गोपनीय कोड नहीं बताएं।",
-                    "docs/SECURITY.md", "hi")).isEqualTo("CivicAssist को गोपनीय कोड नहीं बताएं।");
-            assertThat(payload.get()).contains("plain Hindi", "secret_hi").doesNotContain("test-key");
+            assertThat(provider.generate("submit_hi", "शिकायत कैसे दर्ज करें", SUBMIT_HI,
+                    "docs/SECURITY.md", "hi")).isEqualTo(SUBMIT_HI_VARIANT);
+            assertThat(payload.get()).contains(SUBMIT_HI, SUBMIT_HI_VARIANT, "submit_hi").doesNotContain("test-key");
         } finally { server.stop(0); }
     }
 
@@ -200,7 +242,8 @@ class GeminiAssistantProviderTest {
             var uri = java.net.URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/generate");
             GeminiAssistantProvider provider = new GeminiAssistantProvider(true, "gemini", "test-key", "test-model", 1,
                     500, new ObjectMapper(), uri);
-            assertThat(provider.generate("tracking", "Track", "Approved text", "docs/SECURITY.md")).isNull();
+            assertThat(provider.generate("tracking", "Track", TRACKING, "docs/SECURITY.md")).isNull();
+            assertThat(provider.diagnosticCode()).isEqualTo("timeout");
         } finally { server.stop(0); }
     }
 }

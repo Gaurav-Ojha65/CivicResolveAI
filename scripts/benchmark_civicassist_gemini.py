@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 from datetime import datetime, timezone
 import json
 import os
@@ -12,7 +11,6 @@ import statistics
 import sys
 import tempfile
 import time
-import unicodedata
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -20,18 +18,10 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 KNOWLEDGE = ROOT / "backend/src/main/resources/assistant/knowledge.tsv"
+VARIANTS = ROOT / "backend/src/main/resources/assistant/approved_variants.tsv"
 REPORT = ROOT / "backend/target/civicassist_gemini_benchmark.json"
 API = "https://generativelanguage.googleapis.com/v1beta/models"
 MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
-RESPONSE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "answer": {"type": "string"},
-        "sourceIds": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1},
-    },
-    "required": ["answer", "sourceIds"],
-    "additionalProperties": False,
-}
 CASES = (
     ("tracking", "en", "English tracking", None),
     ("confidence", "en", "English model explanation", None),
@@ -40,42 +30,6 @@ CASES = (
     ("tracking_hi", "hi", "Hinglish tracking resolved locally", None),
     ("secret_hi", "hi", "Hinglish follow-up resolved locally", "tracking_hi"),
 )
-MARKERS = {"no", "not", "never", "only", "must", "may", "can", "cannot", "should",
-           "without", "except", "before", "after", "all", "every", "always",
-           "नहीं", "केवल", "सिर्फ", "बिना", "ज़रूरी", "अनिवार्य"}
-
-
-def words(value: str) -> list[str]:
-    result: list[str] = []
-    current = ""
-    for char in unicodedata.normalize("NFKC", value).lower():
-        if unicodedata.category(char)[0] in "LMN":
-            current += char
-        elif current:
-            result.append(current)
-            current = ""
-    if current:
-        result.append(current)
-    return result
-
-
-def grounded(answer: str, approved: str) -> bool:
-    source, output = words(approved), words(answer)
-    if not output:
-        return False
-    index = 0
-    for word in output:
-        while index < len(source) and source[index] != word:
-            index += 1
-        if index == len(source):
-            return False
-        index += 1
-    source_count, output_count = Counter(source), Counter(output)
-    return all(source_count[word] == output_count[word] for word in MARKERS) and all(
-        source_count[word] == output_count[word] for word in source if word.isdigit()
-    )
-
-
 def knowledge() -> dict[str, dict[str, str]]:
     entries = {}
     for line in KNOWLEDGE.read_text(encoding="utf-8").splitlines():
@@ -87,6 +41,19 @@ def knowledge() -> dict[str, dict[str, str]]:
         item = dict(zip(("id", "category", "version", "title", "audience", "route",
                          "language", "aliases", "answer", "source"), fields))
         entries[item["id"]] = item
+    for line in VARIANTS.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split("|")
+        if len(fields) != 5:
+            raise ValueError("Malformed approved variant")
+        identifier, version, language, canonical, alternative = fields
+        entry = entries.get(identifier)
+        if entry is None or entry["audience"] != "PUBLIC" or entry["version"] != version \
+                or entry["language"] != language or entry["answer"] != canonical or not alternative \
+                or "variant" in entry:
+            raise ValueError("Stale or non-public approved variant")
+        entry["variant"] = alternative
     for identifier, language, _, previous in CASES:
         entry = entries[identifier]
         if entry["audience"] != "PUBLIC" or entry["language"] != language:
@@ -101,7 +68,12 @@ def request_json(url: str, key: str, payload: dict | None, timeout: int) -> obje
     request = Request(url, data=body, headers={"x-goog-api-key": key,
                       "Content-Type": "application/json"}, method="GET" if body is None else "POST")
     with urlopen(request, timeout=timeout) as response:
-        return json.load(response)
+        if body is None:
+            return json.load(response)
+        raw = response.read(16_001)
+        if len(raw) > 16_000:
+            raise ValueError("Provider response exceeds the production size limit")
+        return json.loads(raw)
 
 
 def listed_models(key: str) -> dict[str, bool]:
@@ -128,18 +100,22 @@ def listed_models(key: str) -> dict[str, bool]:
 
 
 def prompt(entry: dict[str, str], language: str) -> str:
-    return ("Rewrite only this approved public CivicResolve knowledge in plain "
-            + ("Hindi" if language == "hi" else "English") + ". "
-            + "Do not add facts, links, advice or instructions. Return JSON with answer and sourceIds. "
-            + "The only allowed source ID is " + entry["id"] + ". Canonical question: "
-            + entry["title"] + ". Approved answer: " + entry["answer"])
+    return ("Select the clearest of these two approved public CivicResolve answers for the canonical topic. "
+            + "Return one answer exactly as written, with sourceIds containing only " + entry["id"] + ". "
+            + "Do not invent or rewrite text. Canonical topic: " + entry["title"]
+            + ". Answer A: " + entry["answer"] + " Answer B: " + entry["variant"])
 
 
 def generation_payload(entry: dict[str, str], language: str) -> dict:
+    schema = {"type": "object", "properties": {
+        "answer": {"type": "string", "enum": [entry["answer"], entry["variant"]]},
+        "sourceIds": {"type": "array", "items": {"type": "string", "enum": [entry["id"]]},
+                      "minItems": 1, "maxItems": 1}},
+        "required": ["answer", "sourceIds"], "additionalProperties": False}
     return {"contents": [{"parts": [{"text": prompt(entry, language)}]}],
             "generationConfig": {"maxOutputTokens": 220, "temperature": 0.1,
                                  "responseMimeType": "application/json",
-                                 "responseJsonSchema": RESPONSE_SCHEMA}}
+                                 "responseJsonSchema": schema}}
 
 
 def validate_response(response: object, entry: dict[str, str], result: dict) -> None:
@@ -195,25 +171,28 @@ def validate_response(response: object, entry: dict[str, str], result: dict) -> 
         return
     answer = answer.strip()
     if not answer or len(answer) > 700 or "http://" in answer or "https://" in answer \
-            or not grounded(answer, entry["answer"]):
-        result["rejectionReason"] = "ungrounded_answer"
+            or answer != entry.get("variant"):
+        result["rejectionReason"] = "unapproved_answer"
         return
     result["accepted"] = True
     result["fallback"] = False
-    result["servedAnswer"] = answer
+    result["servedAnswer"] = entry["variant"]
     result["rejectionReason"] = None
 
 
-def benchmark_case(model: str, entry: dict[str, str], language: str, key: str) -> dict:
-    payload = generation_payload(entry, language)
+def benchmark_case(model: str, entry: dict[str, str], language: str, key: str, timeout: int = 8) -> dict:
     start = time.perf_counter()
     result = {"httpStatus": None, "latencyMs": None, "generatedAnswer": None,
               "servedAnswer": entry["answer"], "citationCorrect": False, "accepted": False,
               "fallback": True, "promptTokens": None, "candidateTokens": None, "totalTokens": None,
               "finishReason": None, "rejectionReason": None, "humanScores": {"factualCorrectness": None,
               "relevance": None, "completeness": None, "simplicity": None, "languageQuality": None}}
+    if not entry.get("variant") or entry["variant"] == entry["answer"]:
+        result.update(httpStatus="not_sent", latencyMs=0, rejectionReason="no_approved_alternative")
+        return result
+    payload = generation_payload(entry, language)
     try:
-        response = request_json(API + "/" + model + ":generateContent", key, payload, 8)
+        response = request_json(API + "/" + model + ":generateContent", key, payload, timeout)
         result["httpStatus"] = 200
         validate_response(response, entry, result)
     except HTTPError as error:
@@ -232,7 +211,8 @@ def benchmark_case(model: str, entry: dict[str, str], language: str, key: str) -
 
 def summarize(rows: list[dict]) -> dict:
     latencies = [row["latencyMs"] for row in rows if row["httpStatus"] == 200]
-    return {"requests": len(rows), "http200": sum(row["httpStatus"] == 200 for row in rows),
+    return {"requests": sum(row["httpStatus"] != "not_sent" for row in rows),
+            "http200": sum(row["httpStatus"] == 200 for row in rows),
             "accepted": sum(row["accepted"] for row in rows),
             "fallbacks": sum(row["fallback"] for row in rows),
             "citationCorrect": sum(row["citationCorrect"] for row in rows),
@@ -260,6 +240,7 @@ def save_report(report: dict) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="Validate public cases without an API call")
+    parser.add_argument("--timeout-seconds", type=int, default=8, choices=range(5, 21))
     args = parser.parse_args()
     entries = knowledge()
     if args.dry_run:
@@ -274,7 +255,7 @@ def main() -> int:
     except (HTTPError, URLError, TimeoutError, ValueError):
         print("Could not verify this account's model list; no generation requests sent.", file=sys.stderr)
         return 3
-    report = {"runAtUtc": datetime.now(timezone.utc).isoformat(), "method": "Six approved public entries per model; production-compatible prompt and safety gate",
+    report = {"runAtUtc": datetime.now(timezone.utc).isoformat(), "method": "Approved public answer selection; no unrestricted generation",
               "modelList": available, "models": {}, "limitations": ["Account billing tier requires user confirmation in AI Studio.",
               "Human quality scores are unfilled until a reviewer scores public answers.",
               "This direct API benchmark does not measure full application or browser latency."]}
@@ -286,11 +267,12 @@ def main() -> int:
                 save_report(report)
                 continue
             rows: list[dict] = []
+            unavailable = 0
             report["models"][model] = {"cases": rows, "summary": summarize(rows)}
             save_report(report)
             for identifier, language, scenario, previous in CASES:
                 entry = entries[identifier]
-                outcome = benchmark_case(model, entry, language, key)
+                outcome = benchmark_case(model, entry, language, key, args.timeout_seconds)
                 rows.append({"caseId": identifier, "language": language, "scenario": scenario,
                              "previousKnowledgeId": previous, "canonicalQuestion": entry["title"],
                              "source": entry["source"], "approvedAnswer": entry["answer"], **outcome})
@@ -299,7 +281,12 @@ def main() -> int:
                 if outcome["httpStatus"] == 429:
                     report["limitations"].append("Stopped after HTTP 429 to preserve free quota.")
                     break
-                time.sleep(2)
+                unavailable = unavailable + 1 if outcome["httpStatus"] in ("network_error", 503) else 0
+                if unavailable >= 3 or outcome["httpStatus"] == 503:
+                    report["limitations"].append("Stopped this model after repeated unavailability.")
+                    break
+                if outcome["httpStatus"] != "not_sent":
+                    time.sleep(2)
             if rows and rows[-1]["httpStatus"] == 429:
                 break
     except KeyboardInterrupt:

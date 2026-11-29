@@ -6,5 +6,6 @@ public interface AssistantProvider {
     default String generate(String canonicalId, String title, String approvedAnswer, String source, String language) {
         return generate(canonicalId, title, approvedAnswer, source);
     }
+    default boolean supports(String canonicalId, String approvedAnswer, String language) { return true; }
     String model();
 }

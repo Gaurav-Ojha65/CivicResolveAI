@@ -56,7 +56,7 @@ All screenshots below come from the running application with fictional data. The
 
 ## What works
 
-**CivicAssist AI:** A read-only, context-aware guide now answers curated questions about submission, tracking, reviewer workflows, and model terminology. It provides sources and safe navigation, with a local fallback that needs no API key. Optional Gemini rephrasing is disabled by default and accepts only approved public knowledge; no complaint text is sent. See [architecture, privacy boundary, configuration, and measured evaluation](docs/CIVICASSIST.md). Live model benchmarking and visual verification are still pending; no assistant screenshots are claimed here.
+**CivicAssist AI:** A read-only, context-aware guide answers curated questions about submission, tracking, reviewer workflows, and model terminology. It provides sources and safe navigation, with a local fallback that needs no API key. Optional Gemini selection is disabled by default and can return only exact, reviewed public wording; no complaint text is sent. A fictional end-to-end journey passed with local Chrome, PostgreSQL, NLP, API, and Vite. See [architecture, privacy boundary, recorded benchmark, screenshots, and measured evaluation](docs/CIVICASSIST.md).
 
 | Citizen portal | Reviewer workspace | AI and decision support |
 | --- | --- | --- |

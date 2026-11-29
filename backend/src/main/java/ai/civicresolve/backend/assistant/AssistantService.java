@@ -124,7 +124,8 @@ public class AssistantService {
         if ("technical".equalsIgnoreCase(request.mode())) local += technical(baseId(best.id), best.category);
         String generated = null;
         if (second == null && best.audience.equals("PUBLIC") && language.equals(best.language)
-                && !followUp && !"technical".equalsIgnoreCase(request.mode())) {
+                && !followUp && !"technical".equalsIgnoreCase(request.mode())
+                && provider.supports(best.id, best.answer, language)) {
             generated = provider.generate(best.id, best.title, best.answer, best.source, language);
         }
         String answer = generated == null ? local : generated;

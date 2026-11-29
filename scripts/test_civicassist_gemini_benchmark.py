@@ -1,21 +1,37 @@
 import json
+import io
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from benchmark_civicassist_gemini import CASES, benchmark_case, generation_payload, grounded, knowledge, main, prompt
+from benchmark_civicassist_gemini import CASES, ROOT, benchmark_case, generation_payload, knowledge, main, prompt, request_json
 
 
 class GeminiBenchmarkSafetyTest(unittest.TestCase):
-    def test_meaning_reversals_are_rejected(self):
-        self.assertFalse(grounded("AI classification does approve complaints.",
-                                  "AI classification does not approve complaints."))
-        self.assertFalse(grounded("AI can override a reviewer.",
-                                  "A reviewer can override AI."))
-        self.assertFalse(grounded("Review takes 3 days.", "Review takes 30 days."))
-        self.assertTrue(grounded("AI classification does not approve complaints.",
-                                 "AI classification does not approve complaints."))
+    def test_oversized_generation_response_is_rejected_before_parsing(self):
+        with patch("benchmark_civicassist_gemini.urlopen", return_value=io.BytesIO(b"x" * 16_001)):
+            with self.assertRaises(ValueError):
+                request_json("https://example.invalid", "local-test-key", {"contents": []}, 8)
+
+    def test_recorded_flash_lite_responses_use_only_reviewed_variants(self):
+        rows = json.loads((ROOT / "scripts/fixtures/civicassist_flash_lite_2026-11-26.json").read_text(encoding="utf-8"))
+        entries = knowledge()
+        self.assertEqual(len(rows), 6)
+        accepted = 0
+        for row in rows:
+            with self.subTest(case=row["caseId"]):
+                entry = entries[row["caseId"]]
+                self.assertEqual(row["approvedAnswer"], entry["answer"])
+                response = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(
+                    {"answer": row["generatedAnswer"], "sourceIds": [row["caseId"]]})}]}}]}
+                with patch("benchmark_civicassist_gemini.request_json", return_value=response):
+                    result = benchmark_case("gemini-3.5-flash-lite", entry, entry["language"], "local-test-key")
+                expected = entry.get("variant") != entry["answer"]
+                self.assertEqual(result["accepted"], expected)
+                self.assertEqual(result["servedAnswer"], row["generatedAnswer"] if expected else entry["answer"])
+                accepted += result["accepted"]
+        self.assertEqual(accepted, 5)
 
     def test_every_outbound_case_uses_approved_public_text(self):
         entries = knowledge()
@@ -23,19 +39,33 @@ class GeminiBenchmarkSafetyTest(unittest.TestCase):
             entry = entries[identifier]
             self.assertEqual(entry["audience"], "PUBLIC")
             self.assertEqual(entry["language"], language)
-            outbound = prompt(entry, language)
-            self.assertIn(entry["title"], outbound)
-            self.assertIn(entry["answer"], outbound)
-            self.assertNotIn("GEMINI_API_KEY", outbound)
-            schema = generation_payload(entry, language)["generationConfig"]["responseJsonSchema"]
-            self.assertEqual(schema["type"], "object")
-            self.assertEqual(schema["required"], ["answer", "sourceIds"])
+            if entry.get("variant") != entry["answer"]:
+                outbound = prompt(entry, language)
+                self.assertIn(entry["title"], outbound)
+                self.assertIn(entry["answer"], outbound)
+                self.assertIn(entry["variant"], outbound)
+                self.assertNotIn("GEMINI_API_KEY", outbound)
+                schema = generation_payload(entry, language)["generationConfig"]["responseJsonSchema"]
+                self.assertEqual(schema["type"], "object")
+                self.assertEqual(schema["properties"]["answer"]["enum"], [entry["answer"], entry["variant"]])
+
+    def test_mandatory_caveats_remain_in_reviewed_variants(self):
+        entries = knowledge()
+        for identifier, required in {
+            "tracking": ["secret", "CivicAssist will never ask", "public timeline"],
+            "confidence": ["89%", "rather than an 89% probability", "reviewer"],
+            "approved_status": ["reviewer", "routing", "does not mean"],
+            "submit_hi": ["20", "5000", "काल्पनिक", "गोपनीय"],
+            "tracking_hi": ["गोपनीय", "नहीं", "समयरेखा"],
+            "secret_hi": ["न बताएँ", "नहीं मिल सकता"],
+        }.items():
+            for phrase in required:
+                self.assertIn(phrase, entries[identifier]["variant"])
 
     def test_live_response_shape_rejects_reversed_meaning(self):
-        entry = {"id": "approval", "title": "Approval", "answer":
-                 "AI classification does not approve complaints.", "source": "README.md"}
+        entry = knowledge()["approved_status"]
         response = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text":
-                    '{"answer":"AI classification does approve complaints.","sourceIds":["approval"]}'}]}}],
+                    '{"answer":"APPROVED means the consumer won the complaint.","sourceIds":["approved_status"]}'}]}}],
                     "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 10,
                                       "totalTokenCount": 50}}
         with patch("benchmark_civicassist_gemini.request_json", return_value=response):
@@ -48,7 +78,7 @@ class GeminiBenchmarkSafetyTest(unittest.TestCase):
         self.assertEqual(result["totalTokens"], 50)
 
     def test_array_generated_json_reproduces_reported_crash_as_fallback(self):
-        entry = {"id": "tracking", "title": "Track", "answer": "Use the Track page."}
+        entry = knowledge()["tracking"]
         response = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "[]"}]}}]}
         with patch("benchmark_civicassist_gemini.request_json", return_value=response):
             result = benchmark_case("gemini-3.8-flash", entry, "en", "local-test-key")
@@ -59,7 +89,7 @@ class GeminiBenchmarkSafetyTest(unittest.TestCase):
         self.assertEqual(result["servedAnswer"], entry["answer"])
 
     def test_malformed_null_missing_and_unexpected_shapes_fall_back(self):
-        entry = {"id": "tracking", "title": "Track", "answer": "Use the Track page."}
+        entry = knowledge()["tracking"]
 
         def wrapped(value):
             return {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": value}]}}]}
@@ -86,6 +116,14 @@ class GeminiBenchmarkSafetyTest(unittest.TestCase):
             result = benchmark_case("gemini-3.8-flash", entry, "en", "local-test-key")
         self.assertEqual(result["rejectionReason"], "invalid_response_json")
         self.assertTrue(result["fallback"])
+
+    def test_no_request_for_identical_or_unapproved_answer(self):
+        entries = knowledge()
+        with patch("benchmark_civicassist_gemini.request_json", side_effect=AssertionError("unexpected API call")):
+            result = benchmark_case("gemini-3.5-flash-lite", entries["secret_hi"], "hi", "local-test-key")
+        self.assertEqual(result["httpStatus"], "not_sent")
+        self.assertTrue(result["fallback"])
+        self.assertIsNone(entries["models"].get("variant"))
 
     def test_interruption_preserves_completed_cases(self):
         first = {"httpStatus": 200, "latencyMs": 10.0, "accepted": False, "fallback": True,
